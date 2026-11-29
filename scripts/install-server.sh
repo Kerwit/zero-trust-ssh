@@ -4,8 +4,11 @@
 #                     sshd-epoch-auth (Zero-Trust Stateless SSH)
 # ═════════════════════════════════════════════════════════════════════════════
 # Uso:
-#   # Descarga binario + aprovisiona sshd-trezor, /etc/ssh/trezor_master.key y sshd:
-#   curl -fsSL https://github.com/Kerwit/zero-trust-ssh/releases/latest/download/install-server.sh | sudo sh -s -- <SERVER_MASTER_HEX_64>
+#   # Descarga binario + solicita SERVER_MASTER_HEX en consola (entrada oculta) y aprovisiona OpenSSH:
+#   curl -fsSL https://github.com/Kerwit/zero-trust-ssh/releases/latest/download/install-server.sh | sudo sh
+#
+#   # Modo no interactivo (pasando SERVER_MASTER_HEX por argumento o variable de entorno):
+#   curl -fsSL https://github.com/Kerwit/zero-trust-ssh/releases/latest/download/install-server.sh | sudo sh -s -- --master-key <SERVER_MASTER_HEX_64>
 #
 #   # Solo descargar/actualizar el binario /usr/local/bin/sshd-epoch-auth:
 #   curl -fsSL https://github.com/Kerwit/zero-trust-ssh/releases/latest/download/install-server.sh | sudo sh -s -- --binary-only
@@ -31,6 +34,8 @@ BIN_DEST="/usr/local/bin/sshd-epoch-auth"
 KEY_FILE="/etc/ssh/trezor_master.key"
 SSHD_DROPIN_DIR="/etc/ssh/sshd_config.d"
 SSHD_DROPIN_FILE="${SSHD_DROPIN_DIR}/00-zero-trust-epoch.conf"
+TMP_DIR=""
+TTY_STATE=""
 
 usage() {
     cat <<'EOF'
@@ -90,6 +95,27 @@ ok()   { printf '[OK]   %s\n' "$*"; }
 warn() { printf '[WARN] %s\n' "$*" >&2; }
 die()  { printf '[ERR]  %s\n' "$*" >&2; exit 1; }
 
+restore_tty() {
+    if [ -n "${TTY_STATE:-}" ]; then
+        stty "$TTY_STATE" < /dev/tty 2>/dev/null || stty echo < /dev/tty 2>/dev/null || true
+        TTY_STATE=""
+    fi
+}
+
+cleanup() {
+    restore_tty
+    if [ -n "${TMP_DIR:-}" ]; then
+        rm -rf "$TMP_DIR"
+    fi
+}
+
+on_interrupt() {
+    restore_tty
+    printf '\n' > /dev/tty 2>/dev/null || true
+    warn "Instalación cancelada. OpenSSH NO ha sido modificado."
+    exit 130
+}
+
 is_valid_hex64() {
     val="$1"
     [ "${#val}" -eq 64 ] || return 1
@@ -97,6 +123,49 @@ is_valid_hex64() {
         *[!0-9a-fA-F]*) return 1 ;;
         *) return 0 ;;
     esac
+}
+
+prompt_master_hex() {
+    if ! (: < /dev/tty) 2>/dev/null; then
+        die "No hay terminal interactiva (/dev/tty) para solicitar SERVER_MASTER_HEX. OpenSSH NO ha sido modificado. Usa --master-key <HEX64> o SERVER_MASTER_HEX=<HEX64>."
+    fi
+
+    log "Introduce la clave maestra SERVER_MASTER_HEX (64 caracteres hexadecimales)."
+    log "La entrada permanecerá oculta; puedes pegarla directamente (Ctrl+C para cancelar sin modificar OpenSSH)."
+
+    while true; do
+        printf 'SERVER_MASTER_HEX (64 hex, oculta): ' > /dev/tty
+        TTY_STATE="$(stty -g < /dev/tty 2>/dev/null || true)"
+        stty -echo < /dev/tty 2>/dev/null || die "No se pudo ocultar la entrada en el terminal. OpenSSH NO ha sido modificado."
+
+        input=""
+        if ! IFS= read -r input < /dev/tty; then
+            restore_tty
+            printf '\n' > /dev/tty
+            die "Entrada cancelada. OpenSSH NO ha sido modificado."
+        fi
+
+        restore_tty
+        printf '\n' > /dev/tty
+
+        candidate="$(printf '%s' "$input" | tr -d '[:space:]')"
+        input=""
+
+        if [ -z "$candidate" ]; then
+            warn "La clave no puede estar vacía. Introduce los 64 caracteres hexadecimales para continuar (Ctrl+C para cancelar)."
+            continue
+        fi
+
+        if is_valid_hex64 "$candidate"; then
+            MASTER_HEX="$candidate"
+            candidate=""
+            ok "Formato de SERVER_MASTER_HEX válido (64 hex / 32 bytes)."
+            return 0
+        fi
+
+        candidate=""
+        warn "Clave inválida: debe tener exactamente 64 caracteres hexadecimales (0-9, a-f). Inténtalo de nuevo (Ctrl+C para cancelar)."
+    done
 }
 
 detect_target() {
@@ -227,9 +296,22 @@ EOF
 }
 
 main() {
+    trap cleanup EXIT
+    trap on_interrupt INT TERM
+
     [ "$(id -u)" -eq 0 ] || die "Este script debe ejecutarse como root (usa sudo)."
 
     target="$(detect_target)"
+
+    if [ "$BINARY_ONLY" != "1" ]; then
+        if [ -z "$MASTER_HEX" ]; then
+            prompt_master_hex
+        else
+            MASTER_HEX="$(printf '%s' "$MASTER_HEX" | tr -d '[:space:]')"
+            is_valid_hex64 "$MASTER_HEX" || die "SERVER_MASTER_HEX debe tener exactamente 64 caracteres hexadecimales (32 bytes). OpenSSH NO ha sido modificado."
+        fi
+    fi
+
     archive="${BINARY_NAME}-${target}.tar.gz"
 
     if [ "$VERSION" = "latest" ]; then
@@ -238,16 +320,15 @@ main() {
         base_url="https://github.com/${REPO}/releases/download/${VERSION}"
     fi
 
-    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/zt-ssh-server-install.XXXXXX")"
-    trap 'rm -rf "$tmp_dir"' EXIT INT TERM
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zt-ssh-server-install.XXXXXX")"
 
     log "Detectada plataforma servidor: ${target}"
     log "Descargando ${archive} desde ${REPO} (${VERSION})..."
-    download_file "${base_url}/${archive}" "${tmp_dir}/${archive}"
+    download_file "${base_url}/${archive}" "${TMP_DIR}/${archive}"
 
-    if download_file "${base_url}/SHA256SUMS.txt" "${tmp_dir}/SHA256SUMS.txt" 2>/dev/null; then
-        expected="$(awk -v f="$archive" '$2 == f || $2 == "*"f {print $1; exit}' "${tmp_dir}/SHA256SUMS.txt")"
-        actual="$(sha256_of "${tmp_dir}/${archive}")"
+    if download_file "${base_url}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
+        expected="$(awk -v f="$archive" '$2 == f || $2 == "*"f {print $1; exit}' "${TMP_DIR}/SHA256SUMS.txt")"
+        actual="$(sha256_of "${TMP_DIR}/${archive}")"
         if [ -n "$expected" ] && [ -n "$actual" ]; then
             if [ "$expected" != "$actual" ]; then
                 die "Fallo de verificación SHA-256 para ${archive} (esperado: ${expected}, obtenido: ${actual})"
@@ -260,8 +341,8 @@ main() {
         warn "No se encontró SHA256SUMS.txt en el release; omitiendo verificación de checksum."
     fi
 
-    tar -xzf "${tmp_dir}/${archive}" -C "${tmp_dir}"
-    bin_path="${tmp_dir}/${BINARY_NAME}"
+    tar -xzf "${TMP_DIR}/${archive}" -C "${TMP_DIR}"
+    bin_path="${TMP_DIR}/${BINARY_NAME}"
     [ -f "$bin_path" ] || die "El archivo descargado no contiene '${BINARY_NAME}'."
 
     install -o root -g root -m 0755 "$bin_path" "${BIN_DEST}"
@@ -272,14 +353,11 @@ main() {
         return 0
     fi
 
-    if [ -z "$MASTER_HEX" ]; then
-        warn "No se proporcionó SERVER_MASTER_HEX: el binario quedó instalado pero OpenSSH no se ha modificado."
-        log "Para completar el aprovisionamiento, ejecuta:"
-        printf '  curl -fsSL %s/install-server.sh | sudo sh -s -- <SERVER_MASTER_HEX_64>\n' "$base_url"
-        return 0
+    if [ -z "$MASTER_HEX" ] || ! is_valid_hex64 "$MASTER_HEX"; then
+        die "No hay una clave SERVER_MASTER_HEX válida; OpenSSH NO ha sido modificado para evitar bloquear el servidor."
     fi
 
-    provision_sshd "$tmp_dir" "$MASTER_HEX"
+    provision_sshd "$TMP_DIR" "$MASTER_HEX"
 }
 
 main

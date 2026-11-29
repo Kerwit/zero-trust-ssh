@@ -64,9 +64,9 @@ curl.exe -fsSL https://github.com/Kerwit/zero-trust-ssh/releases/latest/download
 Descarga el binario estático musl (`x86_64` o `arm64`), verifica su SHA-256, instala `/usr/local/bin/sshd-epoch-auth`, crea el usuario `sshd-trezor`, aprovisiona `/etc/ssh/trezor_master.key` y configura OpenSSH:
 
 ```sh
-curl -fsSL https://github.com/Kerwit/zero-trust-ssh/releases/latest/download/install-server.sh | sudo sh -s -- <SERVER_MASTER_HEX_64>
+curl -fsSL https://github.com/Kerwit/zero-trust-ssh/releases/latest/download/install-server.sh | sudo sh
 ```
-*(Si solo quieres descargar o actualizar el binario `/usr/local/bin/sshd-epoch-auth` sin tocar OpenSSH, usa `--binary-only`.)*
+*(El instalador solicitará `SERVER_MASTER_HEX` de forma interactiva con entrada oculta —permite pegar la clave— y no habilitará Zero-Trust SSH en OpenSSH hasta validar una clave hexadecimal de 64 caracteres y verificar `sshd-epoch-auth`. Para actualizar solo `/usr/local/bin/sshd-epoch-auth` sin tocar OpenSSH, usa `| sudo sh -s -- --binary-only`.)*
 
 ### Comandos del CLI (vinculación con el Enclave Móvil)
 ```sh
