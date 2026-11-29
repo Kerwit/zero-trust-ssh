@@ -157,5 +157,9 @@
       "Bash(rtk:*)",
       "Bash(rpgrep:*)"
     ]
+  },
+  "enabledPlugins": {
+    "rust-analyzer-lsp@claude-plugins-official": true,
+    "security-guidance@claude-plugins-official": true
   }
 }
