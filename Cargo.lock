@@ -838,6 +838,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "hkdf",
+ "libc",
  "sha2",
  "ssh-key",
  "zeroize",

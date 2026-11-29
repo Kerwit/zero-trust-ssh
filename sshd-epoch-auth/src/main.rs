@@ -3,15 +3,130 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use ssh_key::{public::Ed25519PublicKey, PublicKey};
 use std::env;
+use std::fmt;
 use std::fs;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const DEFAULT_MASTER_KEY_PATH: &str = "/etc/ssh/trezor_master.key";
 const DEFAULT_HOSTNAME_PATH: &str = "/etc/hostname";
 const EPOCH_DURATION_SECS: u64 = 3600;
+
+/// Endurece el proceso contra core dumps y depuración/adjuntado de procesos en Unix.
+fn harden_process() {
+    #[cfg(unix)]
+    unsafe {
+        let rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let _ = libc::setrlimit(libc::RLIMIT_CORE, &rlim);
+
+        #[cfg(target_os = "linux")]
+        {
+            let _ = libc::prctl(
+                libc::PR_SET_DUMPABLE,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// Buffer de clave de 32 bytes con dirección estable en heap, bloqueado contra swap (mlock)
+/// en Unix y limpiado deterministamente (zeroize) antes de desbloquear y liberar.
+pub struct LockedKey {
+    data: Box<[u8; 32]>,
+    #[cfg(unix)]
+    locked: bool,
+}
+
+impl LockedKey {
+    pub fn new() -> Self {
+        let data = Box::new([0u8; 32]);
+        #[cfg(unix)]
+        let locked = unsafe {
+            libc::mlock(
+                data.as_ptr() as *const libc::c_void,
+                std::mem::size_of::<[u8; 32]>(),
+            ) == 0
+        };
+        Self {
+            data,
+            #[cfg(unix)]
+            locked,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_locked(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.locked
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
+impl Default for LockedKey {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Deref for LockedKey {
+    type Target = [u8; 32];
+
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl DerefMut for LockedKey {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.data
+    }
+}
+
+impl Zeroize for LockedKey {
+    fn zeroize(&mut self) {
+        self.data.zeroize();
+    }
+}
+
+impl fmt::Debug for LockedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LockedKey([REDACTED])")
+    }
+}
+
+impl Drop for LockedKey {
+    fn drop(&mut self) {
+        self.data.zeroize();
+        #[cfg(unix)]
+        if self.locked {
+            unsafe {
+                let _ = libc::munlock(
+                    self.data.as_ptr() as *const libc::c_void,
+                    std::mem::size_of::<[u8; 32]>(),
+                );
+            }
+        }
+    }
+}
 
 /// Nivel 3: Deriva la clave pública Ed25519 efímera para (ServerMaster, host_id, user, epoch)
 /// Fórmula idéntica a la que ejecuta el Enclave Móvil en el Nivel 3:
@@ -27,7 +142,7 @@ pub fn derive_epoch_authorized_key_line(
     let info = format!("SSH-ED25519-V1:{}:{}", host_id, user);
 
     let hk = Hkdf::<Sha256>::new(Some(&salt), server_master);
-    let mut ephemeral_seed = Zeroizing::new([0u8; 32]);
+    let mut ephemeral_seed = LockedKey::new();
     hk.expand(info.as_bytes(), &mut *ephemeral_seed)
         .map_err(|_| "HKDF expansion failed")?;
 
@@ -52,13 +167,13 @@ pub fn derive_epoch_authorized_key_line(
     ))
 }
 
-/// Parsea una línea hexadecimal de 64 caracteres (32 bytes) en memoria protegida Zeroizing
-pub fn parse_master_key_hex(line: &str) -> Result<Zeroizing<[u8; 32]>, &'static str> {
+/// Parsea una línea hexadecimal de 64 caracteres (32 bytes) en memoria protegida LockedKey
+pub fn parse_master_key_hex(line: &str) -> Result<LockedKey, &'static str> {
     let decoded = Zeroizing::new(hex::decode(line).map_err(|_| "Invalid hex string")?);
     if decoded.len() != 32 {
         return Err("Master key must be exactly 32 bytes (64 hex chars)");
     }
-    let mut key = Zeroizing::new([0u8; 32]);
+    let mut key = LockedKey::new();
     key.copy_from_slice(&decoded);
     Ok(key)
 }
@@ -79,11 +194,18 @@ fn run() -> Result<(), &'static str> {
         return Err("Invalid characters in target username");
     }
 
-    // Permitir override por variables de entorno solo para tests locales; en producción usa rutas fijas
-    let hostname_path =
-        env::var("SSHD_EPOCH_HOSTNAME_PATH").unwrap_or_else(|_| DEFAULT_HOSTNAME_PATH.to_string());
-    let master_key_path =
-        env::var("SSHD_EPOCH_MASTER_KEY_PATH").unwrap_or_else(|_| DEFAULT_MASTER_KEY_PATH.to_string());
+    // Permitir override por variables de entorno exclusivamente en tests; en producción usa rutas fijas
+    #[cfg(test)]
+    let (hostname_path, master_key_path) = (
+        env::var("SSHD_EPOCH_HOSTNAME_PATH").unwrap_or_else(|_| DEFAULT_HOSTNAME_PATH.to_string()),
+        env::var("SSHD_EPOCH_MASTER_KEY_PATH")
+            .unwrap_or_else(|_| DEFAULT_MASTER_KEY_PATH.to_string()),
+    );
+    #[cfg(not(test))]
+    let (hostname_path, master_key_path) = (
+        DEFAULT_HOSTNAME_PATH.to_string(),
+        DEFAULT_MASTER_KEY_PATH.to_string(),
+    );
 
     let raw_hostname = fs::read_to_string(Path::new(&hostname_path))
         .map_err(|_| "Failed to read /etc/hostname")?;
@@ -140,6 +262,7 @@ fn run() -> Result<(), &'static str> {
 }
 
 fn main() {
+    harden_process();
     if let Err(err) = run() {
         // OpenSSH ignora stderr y deniega el acceso si el proceso devuelve != 0
         eprintln!("sshd-epoch-auth error: {}", err);
@@ -214,5 +337,23 @@ mod tests {
             "zzzz000000000000000000000000000000000000000000000000000000000000"
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_locked_key_buffer_zeroize_and_lifecycle() {
+        let mut key = LockedKey::new();
+        assert_eq!(&*key, &[0u8; 32]);
+
+        key.copy_from_slice(&[0xABu8; 32]);
+        assert_eq!(&*key, &[0xABu8; 32]);
+        assert_eq!(format!("{:?}", key), "LockedKey([REDACTED])");
+
+        // En entornos con RLIMIT_MEMLOCK suficiente queda bloqueada; en contenedores restrictivos
+        // degradamos sin pánico pero mantenemos zeroize determinista.
+        let _locked = key.is_locked();
+
+        key.zeroize();
+        assert_eq!(&*key, &[0u8; 32]);
+        drop(key);
     }
 }
