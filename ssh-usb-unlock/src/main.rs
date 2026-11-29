@@ -20,7 +20,7 @@ fn run_unlock(host_id: &str, user: &str, generation: u32) -> Result<(), String> 
     let current_epoch = now_secs / EPOCH_DURATION_SECS;
 
     // 1. Comprobar en < 1ms si la clave de esta hora ya está en el ssh-agent
-    if agent_sync::sync_agent_epochs(host_id, user, current_epoch)? {
+    if agent_sync::sync_agent_epochs(host_id, user, generation, current_epoch)? {
         return Ok(());
     }
 
@@ -33,6 +33,7 @@ fn run_unlock(host_id: &str, user: &str, generation: u32) -> Result<(), String> 
         &locked_seed,
         host_id,
         user,
+        generation,
         current_epoch,
         now_secs,
     )?;
@@ -74,17 +75,19 @@ mod tests {
 
     #[test]
     fn test_locked_buffer_and_openssh_keypair_generation() {
-        let mut seed = LockedBuffer::<32>::new();
+        let mut seed = LockedBuffer::<32>::new().unwrap();
         seed.copy_from_slice(&[0x55u8; 32]);
 
-        let ed_priv = Ed25519PrivateKey::from_bytes(&*seed);
+        let ed_priv = Ed25519PrivateKey::from_bytes(&seed);
         let keypair = Ed25519Keypair::from(ed_priv);
-        let priv_key =
-            PrivateKey::new(KeypairData::Ed25519(keypair), "trezor-epoch:rasphouse:root:498410")
-                .unwrap();
+        let priv_key = PrivateKey::new(
+            KeypairData::Ed25519(keypair),
+            "trezor-epoch:rasphouse:root:0:498410",
+        )
+        .unwrap();
 
         let pub_openssh = priv_key.public_key().to_openssh().unwrap();
         assert!(pub_openssh.starts_with("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI"));
-        assert!(pub_openssh.ends_with("trezor-epoch:rasphouse:root:498410"));
+        assert!(pub_openssh.ends_with("trezor-epoch:rasphouse:root:0:498410"));
     }
 }

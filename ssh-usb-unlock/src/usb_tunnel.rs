@@ -142,6 +142,12 @@ pub fn request_ephemeral_seed_over_usb(
     let mobile_pub = X25519PublicKey::from(mobile_pub_bytes);
 
     let shared_secret = client_secret.diffie_hellman(&mobile_pub);
+    if !shared_secret.was_contributory() {
+        return Err(
+            "Clave pública X25519 del móvil inválida (secreto compartido no contributivo)"
+                .to_string(),
+        );
+    }
 
     // 2. Derivar clave de sesión AEAD con HKDF-SHA256
     let hk = Hkdf::<Sha256>::new(Some(TUNNEL_SALT), shared_secret.as_bytes());
@@ -180,6 +186,12 @@ pub fn request_ephemeral_seed_over_usb(
         "Conexión cerrada por el móvil (¿Solicitud rechazada o tiempo agotado?)".to_string()
     })?;
 
+    if resp_nonce_bytes == req_nonce_bytes {
+        return Err(
+            "Respuesta del móvil rechazada: nonce repetido respecto a la solicitud".to_string(),
+        );
+    }
+
     let mut resp_len_bytes = [0u8; 2];
     stream
         .read_exact(&mut resp_len_bytes)
@@ -215,7 +227,7 @@ pub fn request_ephemeral_seed_over_usb(
         ));
     }
 
-    let mut locked_seed = LockedBuffer::<32>::new();
+    let mut locked_seed = LockedBuffer::<32>::new()?;
     locked_seed.copy_from_slice(&decrypted);
     Ok(locked_seed)
 }

@@ -44,13 +44,19 @@ pub struct LockedBuffer<const N: usize> {
 }
 
 impl<const N: usize> LockedBuffer<N> {
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self, String> {
         let mut data = Box::new([0u8; N]);
 
         #[cfg(unix)]
         unsafe {
             let ptr = data.as_mut_ptr() as *mut libc::c_void;
-            libc::mlock(ptr, N);
+            if libc::mlock(ptr, N) != 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "No se pudo bloquear {} bytes en RAM física (mlock): {}",
+                    N, err
+                ));
+            }
 
             #[cfg(target_os = "macos")]
             libc::madvise(ptr, N, libc::MADV_ZERO_WIRED_PAGES);
@@ -62,16 +68,16 @@ impl<const N: usize> LockedBuffer<N> {
         #[cfg(windows)]
         unsafe {
             let ptr = data.as_mut_ptr() as *mut core::ffi::c_void;
-            win_mem::VirtualLock(ptr, N);
+            if win_mem::VirtualLock(ptr, N) == 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "No se pudo bloquear {} bytes en RAM física (VirtualLock): {}",
+                    N, err
+                ));
+            }
         }
 
-        Self { data }
-    }
-}
-
-impl<const N: usize> Default for LockedBuffer<N> {
-    fn default() -> Self {
-        Self::new()
+        Ok(Self { data })
     }
 }
 
@@ -104,5 +110,19 @@ impl<const N: usize> Drop for LockedBuffer<N> {
             let ptr = self.data.as_mut_ptr() as *mut core::ffi::c_void;
             win_mem::VirtualUnlock(ptr, N);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LockedBuffer;
+
+    #[test]
+    fn test_locked_buffer_new_succeeds_and_allows_read_write() {
+        let mut buf = LockedBuffer::<32>::new()
+            .expect("LockedBuffer::new() debería bloquear 32 bytes en RAM física");
+        assert_eq!(&*buf, &[0u8; 32]);
+        buf.copy_from_slice(&[0xA5u8; 32]);
+        assert_eq!(&*buf, &[0xA5u8; 32]);
     }
 }
