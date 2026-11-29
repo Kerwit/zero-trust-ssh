@@ -108,6 +108,8 @@ jobs:
         run: |
           sh -n scripts/install.sh
           sh -n scripts/install-server.sh
+          bash -n scripts/install_sshd_zero_trust.sh
+          bash -n scripts/orchestrate_zero_trust_ssh.sh
           bash -n scripts/ci/setup-rust.sh
           bash -n scripts/ci/clean-cargo-cache.sh
           bash -n scripts/ci/install-zig-tools.sh
@@ -306,13 +308,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          CLI_VER="$(grep -m1 '^version' ssh-usb-unlock/Cargo.toml | cut -d'"' -f2)"
+          SRV_VER="$(grep -m1 '^version' sshd-epoch-auth/Cargo.toml | cut -d'"' -f2)"
+          if [[ -z "${CLI_VER}" || "${CLI_VER}" != "${SRV_VER}" ]]; then
+            echo "❌ Version mismatch: ssh-usb-unlock (${CLI_VER}) != sshd-epoch-auth (${SRV_VER})" >&2
+            exit 1
+          fi
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF_NAME}"
           elif [[ -n "${INPUT_TAG}" ]]; then
             TAG="${INPUT_TAG}"
           else
-            VER="$(grep -m1 '^version' ssh-usb-unlock/Cargo.toml | cut -d'"' -f2)"
-            TAG="v${VER}"
+            TAG="v${CLI_VER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
         env:

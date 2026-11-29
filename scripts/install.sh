@@ -124,21 +124,17 @@ main() {
     log "Descargando ${archive} desde ${REPO} (${VERSION})..."
     download_file "${base_url}/${archive}" "${tmp_dir}/${archive}"
 
-    # Verificar integridad SHA-256 si SHA256SUMS.txt está disponible
-    if download_file "${base_url}/SHA256SUMS.txt" "${tmp_dir}/SHA256SUMS.txt" 2>/dev/null; then
-        expected="$(awk -v f="$archive" '$2 == f || $2 == "*"f {print $1; exit}' "${tmp_dir}/SHA256SUMS.txt")"
-        actual="$(sha256_of "${tmp_dir}/${archive}")"
-        if [ -n "$expected" ] && [ -n "$actual" ]; then
-            if [ "$expected" != "$actual" ]; then
-                die "Fallo de verificación SHA-256 para ${archive} (esperado: ${expected}, obtenido: ${actual})"
-            fi
-            ok "Integridad SHA-256 verificada."
-        else
-            warn "No se pudo verificar SHA-256 automáticamente; continuando."
-        fi
-    else
-        warn "No se encontró SHA256SUMS.txt en el release; omitiendo verificación de checksum."
+    # Verificar integridad SHA-256 (fail-closed)
+    download_file "${base_url}/SHA256SUMS.txt" "${tmp_dir}/SHA256SUMS.txt" \
+        || die "No se pudo descargar SHA256SUMS.txt del release; abortando instalación."
+    expected="$(awk -v f="$archive" '$2 == f || $2 == "*"f {print $1; exit}' "${tmp_dir}/SHA256SUMS.txt")"
+    [ -n "$expected" ] || die "SHA256SUMS.txt no contiene una entrada para ${archive}; abortando instalación."
+    actual="$(sha256_of "${tmp_dir}/${archive}")"
+    [ -n "$actual" ] || die "No se encontró una herramienta SHA-256 (sha256sum, shasum u openssl); abortando instalación."
+    if [ "$expected" != "$actual" ]; then
+        die "Fallo de verificación SHA-256 para ${archive} (esperado: ${expected}, obtenido: ${actual})"
     fi
+    ok "Integridad SHA-256 verificada."
 
     tar -xzf "${tmp_dir}/${archive}" -C "${tmp_dir}"
     bin_path="${tmp_dir}/${BINARY_NAME}"

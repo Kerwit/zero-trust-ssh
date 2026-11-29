@@ -236,14 +236,20 @@ provision_sshd() {
         chattr -i "${KEY_FILE}" 2>/dev/null || true
     fi
 
-    cat <<EOF > "${KEY_FILE}"
+    (
+        umask 077
+        key_tmp="$(mktemp /etc/ssh/.trezor_master.key.XXXXXX)"
+        trap 'rm -f "$key_tmp"' EXIT
+        cat <<EOF > "$key_tmp"
 # Zero-Trust SSH ServerMaster (Host: ${HOST_ID})
 # Formato: 1 clave hexadecimal de 64 chars por línea (soporta múltiples slots para rotación)
 ${master_hex}
 EOF
-
-    chown "root:${AUTH_USER}" "${KEY_FILE}"
-    chmod 0440 "${KEY_FILE}"
+        chown "root:${AUTH_USER}" "$key_tmp"
+        chmod 0440 "$key_tmp"
+        mv -f "$key_tmp" "${KEY_FILE}"
+        trap - EXIT
+    )
     chattr +i "${KEY_FILE}" 2>/dev/null || true
     ok "${KEY_FILE} aprovisionado y blindado (0440 + chattr +i)."
 
@@ -326,20 +332,17 @@ main() {
     log "Descargando ${archive} desde ${REPO} (${VERSION})..."
     download_file "${base_url}/${archive}" "${TMP_DIR}/${archive}"
 
-    if download_file "${base_url}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
-        expected="$(awk -v f="$archive" '$2 == f || $2 == "*"f {print $1; exit}' "${TMP_DIR}/SHA256SUMS.txt")"
-        actual="$(sha256_of "${TMP_DIR}/${archive}")"
-        if [ -n "$expected" ] && [ -n "$actual" ]; then
-            if [ "$expected" != "$actual" ]; then
-                die "Fallo de verificación SHA-256 para ${archive} (esperado: ${expected}, obtenido: ${actual})"
-            fi
-            ok "Integridad SHA-256 verificada."
-        else
-            warn "No se pudo verificar SHA-256 automáticamente; continuando."
-        fi
-    else
-        warn "No se encontró SHA256SUMS.txt en el release; omitiendo verificación de checksum."
+    # Verificar integridad SHA-256 (fail-closed)
+    download_file "${base_url}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt" \
+        || die "No se pudo descargar SHA256SUMS.txt del release; abortando instalación."
+    expected="$(awk -v f="$archive" '$2 == f || $2 == "*"f {print $1; exit}' "${TMP_DIR}/SHA256SUMS.txt")"
+    [ -n "$expected" ] || die "SHA256SUMS.txt no contiene una entrada para ${archive}; abortando instalación."
+    actual="$(sha256_of "${TMP_DIR}/${archive}")"
+    [ -n "$actual" ] || die "No se encontró una herramienta SHA-256 (sha256sum, shasum u openssl); abortando instalación."
+    if [ "$expected" != "$actual" ]; then
+        die "Fallo de verificación SHA-256 para ${archive} (esperado: ${expected}, obtenido: ${actual})"
     fi
+    ok "Integridad SHA-256 verificada."
 
     tar -xzf "${TMP_DIR}/${archive}" -C "${TMP_DIR}"
     bin_path="${TMP_DIR}/${BINARY_NAME}"

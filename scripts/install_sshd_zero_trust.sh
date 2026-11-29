@@ -44,14 +44,20 @@ if [[ -f "${KEY_FILE}" ]]; then
     chattr -i "${KEY_FILE}" 2>/dev/null || true
 fi
 
-cat <<EOF > "${KEY_FILE}"
+(
+    umask 077
+    key_tmp="$(mktemp /etc/ssh/.trezor_master.key.XXXXXX)"
+    trap 'rm -f "$key_tmp"' EXIT
+    cat <<EOF > "${key_tmp}"
 # Zero-Trust SSH ServerMaster (Host: ${HOST_ID})
 # Formato: 1 clave hexadecimal de 64 chars por línea (soporta múltiples slots para rotación)
 ${SERVER_MASTER_HEX}
 EOF
-
-chown root:"${AUTH_USER}" "${KEY_FILE}"
-chmod 0440 "${KEY_FILE}"
+    chown root:"${AUTH_USER}" "${key_tmp}"
+    chmod 0440 "${key_tmp}"
+    mv -f "${key_tmp}" "${KEY_FILE}"
+    trap - EXIT
+)
 chattr +i "${KEY_FILE}" 2>/dev/null || true
 echo "   -> ${KEY_FILE} aprovisionado y blindado (0440 + chattr +i)."
 

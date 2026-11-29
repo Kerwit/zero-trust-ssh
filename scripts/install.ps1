@@ -1,4 +1,4 @@
-# ═════════════════════════════════════════════════════════════════════════════
+﻿# ═════════════════════════════════════════════════════════════════════════════
 # install.ps1 — Instalador Windows (x64 & ARM64) de ssh-usb-unlock
 # ═════════════════════════════════════════════════════════════════════════════
 # Uso con curl.exe (nativo en Windows 10/11):
@@ -76,21 +76,19 @@ try {
 
     try {
         Invoke-Download -Url "$BaseUrl/SHA256SUMS.txt" -Destination $SumsPath
-        $expectedLine = Get-Content $SumsPath | Where-Object { $_ -match "\s+\*?$([Regex]::Escape($Archive))$" } | Select-Object -First 1
-        if ($expectedLine) {
-            $expectedHash = ($expectedLine.Trim() -split "\s+")[0].ToLowerInvariant()
-            $actualHash = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($expectedHash -ne $actualHash) {
-                throw "Fallo de verificación SHA-256 para $Archive (esperado: $expectedHash, obtenido: $actualHash)"
-            }
-            Write-Host "[OK]   Integridad SHA-256 verificada."
-        }
     } catch {
-        if ($_.Exception.Message -like "Fallo de verificación SHA-256*") {
-            throw
-        }
-        Write-Warning "No se pudo descargar/verificar SHA256SUMS.txt; continuando."
+        throw "No se pudo descargar SHA256SUMS.txt del release: $($_.Exception.Message)"
     }
+    $expectedLine = Get-Content $SumsPath | Where-Object { $_ -match "\s+\*?$([Regex]::Escape($Archive))$" } | Select-Object -First 1
+    if (-not $expectedLine) {
+        throw "SHA256SUMS.txt no contiene una entrada para $Archive; abortando instalación."
+    }
+    $expectedHash = ($expectedLine.Trim() -split "\s+")[0].ToLowerInvariant()
+    $actualHash = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($expectedHash -ne $actualHash) {
+        throw "Fallo de verificación SHA-256 para $Archive (esperado: $expectedHash, obtenido: $actualHash)"
+    }
+    Write-Host "[OK]   Integridad SHA-256 verificada."
 
     Expand-Archive -Path $ArchivePath -DestinationPath $TempDir -Force
     $ExtractedBin = Join-Path $TempDir $BinaryName

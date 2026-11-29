@@ -256,7 +256,7 @@ fn timestamp_slug() -> String {
     )
 }
 
-fn strip_managed_block(content: &str, alias: &str) -> (String, bool) {
+fn strip_managed_block(content: &str, alias: &str) -> Result<(String, bool), String> {
     let marker_start = format!("{}{}{}", BLOCK_START_PREFIX, alias, BLOCK_START_SUFFIX);
     let marker_end = format!("{}{}{}", BLOCK_END_PREFIX, alias, BLOCK_END_SUFFIX);
 
@@ -283,22 +283,32 @@ fn strip_managed_block(content: &str, alias: &str) -> (String, bool) {
         }
     }
 
+    if skipping {
+        return Err(format!(
+            "Bloque gestionado corrupto para '{}': falta el marcador de cierre '{}'. No se modificó el archivo para preservar la configuración.",
+            alias, marker_end
+        ));
+    }
+
     let mut result = out_lines.join("\n");
     if !result.is_empty() && !result.ends_with('\n') {
         result.push('\n');
     }
-    (result, found)
+    Ok((result, found))
 }
 
 fn create_config_backup(config_path: &Path) -> Result<Option<PathBuf>, String> {
     if !config_path.exists() {
         return Ok(None);
     }
-    let backup_name = format!("config.bak.{}", timestamp_slug());
-    let backup_path = config_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(backup_name);
+    let parent = config_path.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = format!("config.bak.{}", timestamp_slug());
+    let mut backup_path = parent.join(&base_name);
+    let mut suffix: u32 = 1;
+    while backup_path.exists() {
+        backup_path = parent.join(format!("{}.{}", base_name, suffix));
+        suffix += 1;
+    }
     fs::copy(config_path, &backup_path).map_err(|e| {
         format!(
             "No se pudo crear backup de '{}': {}",
@@ -314,7 +324,6 @@ fn create_config_backup(config_path: &Path) -> Result<Option<PathBuf>, String> {
 pub fn upsert_host_block(ssh_dir: &Path, entry: &LinkedHost) -> Result<Option<PathBuf>, String> {
     ensure_ssh_dir(ssh_dir)?;
     let config_path = ssh_dir.join("config");
-    let backup = create_config_backup(&config_path)?;
 
     let existing = if config_path.exists() {
         fs::read_to_string(&config_path)
@@ -323,7 +332,8 @@ pub fn upsert_host_block(ssh_dir: &Path, entry: &LinkedHost) -> Result<Option<Pa
         String::new()
     };
 
-    let (mut cleaned, _) = strip_managed_block(&existing, &entry.alias);
+    let (mut cleaned, _) = strip_managed_block(&existing, &entry.alias)?;
+    let backup = create_config_backup(&config_path)?;
     if !cleaned.is_empty() && !cleaned.ends_with("\n\n") {
         if !cleaned.ends_with('\n') {
             cleaned.push('\n');
@@ -348,7 +358,7 @@ pub fn remove_host_block(ssh_dir: &Path, alias: &str) -> Result<(bool, Option<Pa
 
     let existing = fs::read_to_string(&config_path)
         .map_err(|e| format!("No se pudo leer '{}': {}", config_path.display(), e))?;
-    let (cleaned, found) = strip_managed_block(&existing, alias);
+    let (cleaned, found) = strip_managed_block(&existing, alias)?;
     if !found {
         return Ok((false, None));
     }
@@ -1035,6 +1045,83 @@ mod tests {
         let content = fs::read_to_string(&rc).unwrap();
         assert_eq!(content.matches(PATH_MARKER_START).count(), 1);
         assert!(content.contains(&ssh_dir.to_string_lossy().to_string()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_strip_managed_block_rejects_unclosed_marker() {
+        let dir = temp_test_dir("unclosed-marker");
+        let corrupted = "\
+Host github.com
+    User git
+
+# >>> zero-trust-ssh: broken-srv >>>
+Host broken-srv
+    HostName 10.0.0.9
+
+Host other-important-host
+    HostName 10.0.0.10
+";
+        fs::write(dir.join("config"), corrupted).unwrap();
+
+        let err = strip_managed_block(corrupted, "broken-srv").unwrap_err();
+        assert!(err.contains("broken-srv"));
+        assert!(err.contains("# <<< zero-trust-ssh: broken-srv <<<"));
+
+        let entry = LinkedHost {
+            alias: "broken-srv".to_string(),
+            host: "10.0.0.9".to_string(),
+            port: 22,
+            user: "ubuntu".to_string(),
+            host_id: "broken".to_string(),
+            generation: 1,
+            exec_bin: "/usr/local/bin/ssh-usb-unlock".to_string(),
+        };
+        assert!(upsert_host_block(&dir, &entry).is_err());
+        assert!(remove_host_block(&dir, "broken-srv").is_err());
+
+        // El archivo original (incluyendo bloques posteriores) debe permanecer intacto
+        let after = fs::read_to_string(dir.join("config")).unwrap();
+        assert_eq!(after, corrupted);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_create_config_backup_disambiguates_collisions() {
+        let dir = temp_test_dir("backup-collision");
+        let cfg = dir.join("config");
+
+        fs::write(&cfg, "Host first\n").unwrap();
+        let bak1 = create_config_backup(&cfg).unwrap().unwrap();
+
+        fs::write(&cfg, "Host second\n").unwrap();
+        let bak2 = create_config_backup(&cfg).unwrap().unwrap();
+
+        fs::write(&cfg, "Host third\n").unwrap();
+        let bak3 = create_config_backup(&cfg).unwrap().unwrap();
+
+        assert_ne!(bak1, bak2);
+        assert_ne!(bak2, bak3);
+        assert_ne!(bak1, bak3);
+
+        assert_eq!(fs::read_to_string(&bak1).unwrap(), "Host first\n");
+        assert_eq!(fs::read_to_string(&bak2).unwrap(), "Host second\n");
+        assert_eq!(fs::read_to_string(&bak3).unwrap(), "Host third\n");
+
+        // Pre-crear explícitamente el nombre base actual para garantizar que el sufijo .1/.2 funciona
+        let slug = timestamp_slug();
+        let forced_base = dir.join(format!("config.bak.{}", slug));
+        if !forced_base.exists() {
+            fs::write(&forced_base, "preexisting\n").unwrap();
+        }
+        let forced_next = create_config_backup(&cfg).unwrap().unwrap();
+        let forced_name = forced_next.file_name().unwrap().to_string_lossy();
+        assert!(
+            forced_name.starts_with(&format!("config.bak.{}.", slug))
+                || forced_next != forced_base
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
