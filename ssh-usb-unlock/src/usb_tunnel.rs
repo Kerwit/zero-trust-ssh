@@ -122,6 +122,9 @@ pub fn request_ephemeral_seed_over_usb(
         )
     })?;
 
+    // Desactivar Nagle para minimizar latencia frente al sondeo SSH v1 (150 ms) del Enclave Móvil
+    let _ = stream.set_nodelay(true);
+
     // 60 segundos de margen para aceptar el diálogo y poner la huella en el móvil
     stream
         .set_read_timeout(Some(Duration::from_secs(60)))
@@ -134,6 +137,9 @@ pub fn request_ephemeral_seed_over_usb(
     stream
         .write_all(client_pub.as_bytes())
         .map_err(|e| format!("Error enviando pubkey X25519 por USB: {}", e))?;
+    stream
+        .flush()
+        .map_err(|e| format!("Error vaciando buffer de pubkey X25519 por USB: {}", e))?;
 
     let mut mobile_pub_bytes = [0u8; 32];
     stream
@@ -168,11 +174,12 @@ pub fn request_ephemeral_seed_over_usb(
         .map_err(|_| "Fallo al cifrar solicitud USB".to_string())?;
 
     let len_be = (ciphertext.len() as u16).to_be_bytes();
-    stream
-        .write_all(&req_nonce_bytes)
-        .map_err(|e| e.to_string())?;
-    stream.write_all(&len_be).map_err(|e| e.to_string())?;
-    stream.write_all(&ciphertext).map_err(|e| e.to_string())?;
+    let mut frame = Vec::with_capacity(req_nonce_bytes.len() + len_be.len() + ciphertext.len());
+    frame.extend_from_slice(&req_nonce_bytes);
+    frame.extend_from_slice(&len_be);
+    frame.extend_from_slice(&ciphertext);
+
+    stream.write_all(&frame).map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
 
     eprintln!(
